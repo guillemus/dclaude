@@ -1,0 +1,13 @@
+[tools]
+odin = "dev-2026-11a"
+# For odinfmt.
+ols = "dev-2026-10"
+
+# Odin follows odinfmt.json; testdata is recorded output, left as it is.
+[tasks.format]
+description = "Format the Odin sources"
+run = [
+  "odinfmt -w claude >/dev/null",
+  "odinfmt -w examples >/dev/null",
+  "odinfmt -w tests >/dev/null",
+]

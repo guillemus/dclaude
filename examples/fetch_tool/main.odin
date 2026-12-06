@@ -10,11 +10,18 @@ import "core:strings"
 
 MAX_BODY :: 20_000
 
-fetch_url :: proc(input: json.Value, user_data: rawptr) -> claude.Tool_Output {
-	url := claude.field_string(input, "url")
-	fmt.printfln("\n[fetch_url %s]", url)
+Fetch_Args :: struct {
+	url: string,
+}
 
-	body, status, ok := http_get(url)
+fetch_url :: proc(input: string, user_data: rawptr) -> claude.Tool_Output {
+	args: Fetch_Args
+	if json.unmarshal_string(input, &args) != nil {
+		return {text = "Expected {\"url\": string}.", is_error = true}
+	}
+	fmt.printfln("\n[fetch_url %s]", args.url)
+
+	body, status, ok := http_get(args.url)
 	if !ok do return {text = body, is_error = true}
 
 	if len(body) > MAX_BODY do body = body[:MAX_BODY]
@@ -22,9 +29,11 @@ fetch_url :: proc(input: json.Value, user_data: rawptr) -> claude.Tool_Output {
 	return {text = fmt.aprintf("HTTP %d\n\n%s", status, body)}
 }
 
-ask_permission :: proc(request: claude.Permission_Request, user_data: rawptr) -> claude.Permission {
-	input_json := claude.to_json(request.input, context.temp_allocator)
-	fmt.printf("\nAllow %s %s? [y/N] ", request.tool_name, input_json)
+ask_permission :: proc(
+	request: claude.Permission_Request,
+	user_data: rawptr,
+) -> claude.Permission {
+	fmt.printf("\nAllow %s %s? [y/N] ", request.tool_name, request.input)
 
 	buffer: [64]byte
 	read_count, _ := os.read(os.stdin, buffer[:])
@@ -39,19 +48,22 @@ main :: proc() {
 	prompt := "What is the title of the page at https://odin-lang.org? Use the fetch_url tool."
 	if len(os.args) > 1 do prompt = os.args[1]
 
-	session, err := claude.query(prompt, {
-		model          = "haiku",
-		no_persistence = true,
-		can_use_tool   = ask_permission,
-		tools          = {
-			{
-				name         = "fetch_url",
-				description  = "Fetches a URL with an HTTP GET and returns the status and body.",
-				input_schema = `{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`,
-				handler      = fetch_url,
+	session, err := claude.query(
+		prompt,
+		{
+			model = "haiku",
+			no_persistence = true,
+			can_use_tool = ask_permission,
+			tools = {
+				{
+					name = "fetch_url",
+					description = "Fetches a URL with an HTTP GET and returns the status and body.",
+					input_schema = `{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}`,
+					handler = fetch_url,
+				},
 			},
 		},
-	})
+	)
 	if err != nil {
 		fmt.eprintln("could not start claude:", err)
 		os.exit(1)

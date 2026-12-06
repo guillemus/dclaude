@@ -3,8 +3,9 @@ package claude
 import "core:encoding/json"
 import "core:strings"
 
-// One line of output from Claude Code. Every message keeps the full decoded
-// line in `raw`, for fields this package doesn't model.
+// One line of output from Claude Code. Free-form JSON (tool inputs, structured
+// output, the whole line in `raw`) comes as JSON text: read it into your own
+// struct with json.unmarshal_string.
 Message :: union {
 	System,
 	Assistant,
@@ -23,7 +24,8 @@ System :: struct {
 	cwd:             string,
 	permission_mode: string,
 	tools:           []string,
-	raw:             json.Value,
+	// The whole line.
+	raw:             string,
 }
 
 Assistant :: struct {
@@ -35,7 +37,7 @@ Assistant :: struct {
 	session_id:         string,
 	// API error kind, e.g. "rate_limit", when the request failed.
 	error:              string,
-	raw:                json.Value,
+	raw:                string,
 }
 
 // Mostly tool results being fed back to the model.
@@ -43,7 +45,7 @@ User :: struct {
 	content:            []Block,
 	parent_tool_use_id: string,
 	session_id:         string,
-	raw:                json.Value,
+	raw:                string,
 }
 
 // The last message of every turn.
@@ -59,25 +61,28 @@ Result :: struct {
 	duration_api_ms:   int,
 	total_cost_usd:    f64,
 	stop_reason:       string,
-	usage:             json.Value,
-	// Set when Options.output_schema was given.
-	structured_output: json.Value,
-	raw:               json.Value,
+	// Token counts as JSON.
+	usage:             string,
+	// JSON matching Options.output_schema, when it was given.
+	structured_output: string,
+	raw:               string,
 }
 
 // Raw API stream events, only sent with Options.partial_messages.
-// Use `delta_text` to get text as it is generated.
 Stream_Event :: struct {
-	event:              json.Value,
+	// The text this event adds, if it is a text delta.
+	text:               string,
+	// The API event as JSON.
+	event:              string,
 	parent_tool_use_id: string,
 	session_id:         string,
-	raw:                json.Value,
+	raw:                string,
 }
 
-// Lines this package doesn't model, e.g. "rate_limit_event".
+// Lines this package doesn't model, e.g. "rate_limit_event", or lines whose shape it didn't expect.
 Other :: struct {
 	type: string,
-	raw:  json.Value,
+	raw:  string,
 }
 
 Block :: union {
@@ -101,140 +106,25 @@ Thinking :: struct {
 Tool_Use :: struct {
 	id:    string,
 	name:  string,
-	input: json.Value,
+	// The tool's input as JSON.
+	input: string,
 }
 
-// `content` is a string or an array of content blocks. See `result_text`.
 Tool_Result :: struct {
 	tool_use_id: string,
-	content:     json.Value,
+	// The text parts of the result joined together.
+	text:        string,
 	is_error:    bool,
 }
 
+// Blocks like images or web search results. `raw` is the block as JSON.
 Other_Block :: struct {
 	type: string,
-	raw:  json.Value,
+	raw:  string,
 }
 
-// Builds a Message from one decoded output line. Strings point into `value`.
-decode :: proc(value: json.Value, allocator := context.allocator) -> Message {
-	context.allocator = allocator
-
-	switch field_string(value, "type") {
-	case "system":
-		system := System {
-			subtype         = field_string(value, "subtype"),
-			session_id      = field_string(value, "session_id"),
-			model           = field_string(value, "model"),
-			cwd             = field_string(value, "cwd"),
-			permission_mode = field_string(value, "permissionMode"),
-			raw             = value,
-		}
-
-		tool_names := field_array(value, "tools")
-		if len(tool_names) > 0 {
-			system.tools = make([]string, len(tool_names))
-			for tool_name, i in tool_names {
-				system.tools[i], _ = tool_name.(json.String)
-			}
-		}
-
-		return system
-
-	case "assistant":
-		return Assistant {
-			content            = decode_blocks(field(value, "message", "content")),
-			model              = field_string(value, "message", "model"),
-			message_id         = field_string(value, "message", "id"),
-			parent_tool_use_id = field_string(value, "parent_tool_use_id"),
-			session_id         = field_string(value, "session_id"),
-			error              = field_string(value, "error"),
-			raw                = value,
-		}
-
-	case "user":
-		return User {
-			content            = decode_blocks(field(value, "message", "content")),
-			parent_tool_use_id = field_string(value, "parent_tool_use_id"),
-			session_id         = field_string(value, "session_id"),
-			raw                = value,
-		}
-
-	case "result":
-		return Result {
-			subtype           = field_string(value, "subtype"),
-			is_error          = field_bool(value, "is_error"),
-			text              = field_string(value, "result"),
-			session_id        = field_string(value, "session_id"),
-			num_turns         = field_int(value, "num_turns"),
-			duration_ms       = field_int(value, "duration_ms"),
-			duration_api_ms   = field_int(value, "duration_api_ms"),
-			total_cost_usd    = field_f64(value, "total_cost_usd"),
-			stop_reason       = field_string(value, "stop_reason"),
-			usage             = field(value, "usage"),
-			structured_output = field(value, "structured_output"),
-			raw               = value,
-		}
-
-	case "stream_event":
-		return Stream_Event {
-			event              = field(value, "event"),
-			parent_tool_use_id = field_string(value, "parent_tool_use_id"),
-			session_id         = field_string(value, "session_id"),
-			raw                = value,
-		}
-	}
-
-	return Other{type = field_string(value, "type"), raw = value}
-}
-
-@(private)
-decode_blocks :: proc(content: json.Value) -> []Block {
-	#partial switch items in content {
-	case json.String:
-		blocks := make([]Block, 1)
-		blocks[0] = Text{string(items)}
-		return blocks
-
-	case json.Array:
-		blocks := make([]Block, len(items))
-		for item, i in items {
-			blocks[i] = decode_block(item)
-		}
-		return blocks
-	}
-
-	return nil
-}
-
-@(private)
-decode_block :: proc(block: json.Value) -> Block {
-	switch field_string(block, "type") {
-	case "text":
-		return Text{text = field_string(block, "text")}
-	case "thinking":
-		return Thinking {
-			thinking  = field_string(block, "thinking"),
-			signature = field_string(block, "signature"),
-		}
-	case "tool_use":
-		return Tool_Use {
-			id    = field_string(block, "id"),
-			name  = field_string(block, "name"),
-			input = field(block, "input"),
-		}
-	case "tool_result":
-		return Tool_Result {
-			tool_use_id = field_string(block, "tool_use_id"),
-			content     = field(block, "content"),
-			is_error    = field_bool(block, "is_error"),
-		}
-	}
-
-	return Other_Block{type = field_string(block, "type"), raw = block}
-}
-
-// The text blocks of an Assistant or User message joined together, or a Result's text.
+// The text of a message: an Assistant or User message's text blocks joined
+// together, a Result's answer, or what a Stream_Event adds.
 text :: proc(message: Message, allocator := context.temp_allocator) -> string {
 	content: []Block
 	#partial switch m in message {
@@ -243,6 +133,8 @@ text :: proc(message: Message, allocator := context.temp_allocator) -> string {
 	case User:
 		content = m.content
 	case Result:
+		return m.text
+	case Stream_Event:
 		return m.text
 	}
 
@@ -255,27 +147,156 @@ text :: proc(message: Message, allocator := context.temp_allocator) -> string {
 	return strings.to_string(builder)
 }
 
-// The text of a tool result, whether it came as a string or as text blocks.
-result_text :: proc(tool_result: Tool_Result, allocator := context.temp_allocator) -> string {
-	#partial switch content in tool_result.content {
-	case json.String:
-		return string(content)
+// Builds a Message from one output line. Lines of an unexpected shape become Other.
+@(private)
+decode :: proc(line: string, type: string) -> Message {
+	switch type {
+	case "system":
+		wire: Wire_System
+		json.unmarshal_string(line, &wire) or_break
 
-	case json.Array:
-		builder := strings.builder_make(allocator)
-		for item in content {
-			strings.write_string(&builder, field_string(item, "text"))
+		return System {
+			subtype = wire.subtype,
+			session_id = wire.session_id,
+			model = wire.model,
+			cwd = wire.cwd,
+			permission_mode = wire.permission_mode,
+			tools = wire.tools,
+			raw = line,
+		}
+
+	case "assistant":
+		wire: Wire_Chat
+		json.unmarshal_string(line, &wire) or_break
+
+		return Assistant {
+			content = decode_content(wire.message.content),
+			model = wire.message.model,
+			message_id = wire.message.id,
+			parent_tool_use_id = wire.parent_tool_use_id,
+			session_id = wire.session_id,
+			error = wire.error,
+			raw = line,
+		}
+
+	case "user":
+		wire: Wire_Chat
+		json.unmarshal_string(line, &wire) or_break
+
+		return User {
+			content = decode_content(wire.message.content),
+			parent_tool_use_id = wire.parent_tool_use_id,
+			session_id = wire.session_id,
+			raw = line,
+		}
+
+	case "result":
+		wire: Wire_Result
+		json.unmarshal_string(line, &wire) or_break
+
+		return Result {
+			subtype = wire.subtype,
+			is_error = wire.is_error,
+			text = wire.result,
+			session_id = wire.session_id,
+			num_turns = wire.num_turns,
+			duration_ms = wire.duration_ms,
+			duration_api_ms = wire.duration_api_ms,
+			total_cost_usd = wire.total_cost_usd,
+			stop_reason = wire.stop_reason,
+			usage = json_text(wire.usage),
+			structured_output = json_text(wire.structured_output),
+			raw = line,
+		}
+
+	case "stream_event":
+		wire: Wire_Stream_Event
+		json.unmarshal_string(line, &wire) or_break
+
+		event := Stream_Event {
+			event              = json_text(wire.event),
+			parent_tool_use_id = wire.parent_tool_use_id,
+			session_id         = wire.session_id,
+			raw                = line,
+		}
+
+		delta: Wire_Text_Delta
+		if json.unmarshal_string(line, &delta) == nil && delta.event.delta.type == "text_delta" {
+			event.text = delta.event.delta.text
+		}
+
+		return event
+	}
+
+	return Other{type = type, raw = line}
+}
+
+@(private)
+decode_content :: proc(content: Wire_Content) -> []Block {
+	switch items in content {
+	case string:
+		blocks := make([]Block, 1)
+		blocks[0] = Text {
+			text = items,
+		}
+		return blocks
+
+	case []json.Value:
+		blocks := make([]Block, len(items))
+		for item, i in items {
+			blocks[i] = decode_block(item)
+		}
+		return blocks
+	}
+
+	return nil
+}
+
+@(private)
+decode_block :: proc(item: json.Value) -> Block {
+	raw := json_text(item)
+
+	wire: Wire_Block
+	if json.unmarshal_string(raw, &wire) != nil {
+		head: Wire_Head
+		_ = json.unmarshal_string(raw, &head)
+		return Other_Block{type = head.type, raw = raw}
+	}
+
+	switch wire.type {
+	case "text":
+		return Text{text = wire.text}
+
+	case "thinking":
+		return Thinking{thinking = wire.thinking, signature = wire.signature}
+
+	case "tool_use":
+		return Tool_Use{id = wire.id, name = wire.name, input = json_text(wire.input)}
+
+	case "tool_result":
+		return Tool_Result {
+			tool_use_id = wire.tool_use_id,
+			text = content_text(wire.content),
+			is_error = wire.is_error,
+		}
+	}
+
+	return Other_Block{type = wire.type, raw = raw}
+}
+
+@(private)
+content_text :: proc(content: Wire_Tool_Content) -> string {
+	switch items in content {
+	case string:
+		return items
+
+	case []Wire_Text_Block:
+		builder := strings.builder_make()
+		for item in items {
+			strings.write_string(&builder, item.text)
 		}
 		return strings.to_string(builder)
 	}
 
 	return ""
-}
-
-// The text added by a partial-message stream event, if it adds any.
-delta_text :: proc(event: Stream_Event) -> (string, bool) {
-	if field_string(event.event, "type") != "content_block_delta" do return "", false
-	if field_string(event.event, "delta", "type") != "text_delta" do return "", false
-
-	return field_string(event.event, "delta", "text"), true
 }

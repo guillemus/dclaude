@@ -1,10 +1,10 @@
 package claude
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:slice"
-import "core:fmt"
 import "core:strings"
 import "core:sync"
 import "core:time"
@@ -93,7 +93,14 @@ open :: proc(opts: Options = {}, allocator := context.allocator) -> (^Session, E
 }
 
 // `open` plus `send`: starts Claude Code and sends the first prompt.
-query :: proc(prompt: string, opts: Options = {}, allocator := context.allocator) -> (^Session, Error) {
+query :: proc(
+	prompt: string,
+	opts: Options = {},
+	allocator := context.allocator,
+) -> (
+	^Session,
+	Error,
+) {
 	session, open_err := open(opts, allocator)
 	if open_err != nil do return nil, open_err
 
@@ -116,22 +123,14 @@ send :: proc(session: ^Session, prompt: string) -> Error {
 		virtual.arena_free_all(&session.turn_arena)
 	}
 
-	builder := strings.builder_make(context.temp_allocator)
-	line := object_begin(&builder)
-	object_string(&line, "type", "user")
-	object_key(&line, "message")
+	line := Wire_User_Line {
+		type       = "user",
+		session_id = "default",
+	}
+	line.message.role = "user"
+	line.message.content = prompt
 
-	message := object_begin(&builder)
-	object_string(&message, "role", "user")
-	object_string(&message, "content", prompt)
-	object_end(&message)
-
-	object_raw(&line, "parent_tool_use_id", "null")
-	object_string(&line, "session_id", "default")
-	object_end(&line)
-	strings.write_byte(&builder, '\n')
-
-	process_write(&session.process, builder.buf[:]) or_return
+	write_line(session, line) or_return
 	session.pending_turns += 1
 
 	return nil
@@ -144,28 +143,28 @@ send :: proc(session: ^Session, prompt: string) -> Error {
 //
 // Messages stay valid until the next `send` or `close`.
 next :: proc(session: ^Session) -> (Message, bool) {
-	for session.pending_turns > 0 && session.err == nil {
-		value := read_value(session, session.opts.idle_timeout) or_break
+	context.allocator = session.turn_allocator
 
-		type := field_string(value, "type")
-		switch type {
+	for session.pending_turns > 0 && session.err == nil {
+		line, head, read_ok := read_line(session, session.opts.idle_timeout)
+		if !read_ok do break
+
+		switch head.type {
 		case "control_request":
-			handle_control_request(session, value)
+			handle_control_request(session, line)
 			continue
 		case "control_response", "control_cancel_request", "keep_alive":
 			continue
 		}
 
-		message := decode(value, session.turn_allocator)
-		message_session_id := field_string(value, "session_id")
-		if session.session_id == "" && message_session_id != "" {
-			session.session_id = strings.clone(message_session_id, session.allocator)
+		message := decode(line, head.type)
+		if session.session_id == "" && head.session_id != "" {
+			session.session_id = strings.clone(head.session_id, session.allocator)
 		}
-		cli_version := field_string(value, "claude_code_version")
-		if session.cli_version == "" && cli_version != "" {
-			session.cli_version = strings.clone(cli_version, session.allocator)
+		if session.cli_version == "" && head.claude_code_version != "" {
+			session.cli_version = strings.clone(head.claude_code_version, session.allocator)
 		}
-		if type == "result" do session.pending_turns -= 1
+		if head.type == "result" do session.pending_turns -= 1
 
 		return message, true
 	}
@@ -183,29 +182,22 @@ cancel :: proc(session: ^Session) {
 // Stops the current turn. Keep calling `next`: the turn still ends with a Result.
 // Safe to call from another thread.
 interrupt :: proc(session: ^Session) -> Error {
-	return send_control_request(session, `{"subtype":"interrupt"}`)
+	return send_control_request(session, Wire_Subtype{subtype = "interrupt"})
 }
 
 // Safe to call from another thread.
 set_model :: proc(session: ^Session, model: string) -> Error {
-	builder := strings.builder_make(context.temp_allocator)
-	request := object_begin(&builder)
-	object_string(&request, "subtype", "set_model")
-	object_string(&request, "model", model)
-	object_end(&request)
-
-	return send_control_request(session, strings.to_string(builder))
+	return send_control_request(session, Wire_Set_Model{subtype = "set_model", model = model})
 }
 
 // Safe to call from another thread.
 set_permission_mode :: proc(session: ^Session, mode: Permission_Mode) -> Error {
-	builder := strings.builder_make(context.temp_allocator)
-	request := object_begin(&builder)
-	object_string(&request, "subtype", "set_permission_mode")
-	object_string(&request, "mode", permission_mode_names[mode])
-	object_end(&request)
+	request := Wire_Set_Permission_Mode {
+		subtype = "set_permission_mode",
+		mode    = permission_mode_names[mode],
+	}
 
-	return send_control_request(session, strings.to_string(builder))
+	return send_control_request(session, request)
 }
 
 // The last part of what Claude Code wrote to stderr, for error reports.
@@ -232,7 +224,14 @@ close :: proc(session: ^Session) {
 
 // Runs one prompt to the end and returns the final answer.
 // The text is allocated with `allocator`. On .Turn_Failed it holds the error.
-ask :: proc(prompt: string, opts: Options = {}, allocator := context.allocator) -> (string, Error) {
+ask :: proc(
+	prompt: string,
+	opts: Options = {},
+	allocator := context.allocator,
+) -> (
+	string,
+	Error,
+) {
 	session, query_err := query(prompt, opts)
 	if query_err != nil do return "", query_err
 	defer close(session)
@@ -251,90 +250,92 @@ ask :: proc(prompt: string, opts: Options = {}, allocator := context.allocator) 
 	return answer, nil
 }
 
-// Reads the next JSON line, skipping lines that aren't JSON (some CLI builds print
-// debug text to stdout). Sets session.err when it can't.
+// Reads the next JSON line into the turn arena, skipping lines that aren't JSON
+// (some CLI builds print debug text to stdout). Sets session.err when it can't.
 @(private)
-read_value :: proc(session: ^Session, timeout: time.Duration) -> (json.Value, bool) {
+read_line :: proc(
+	session: ^Session,
+	timeout: time.Duration,
+) -> (
+	line: string,
+	head: Wire_Head,
+	ok: bool,
+) {
 	for {
 		if sync.atomic_load(&session.cancelled) {
 			session.err = .Cancelled
-			return nil, false
+			return "", {}, false
 		}
 
-		line, status := process_read_line(&session.process, timeout, &session.cancelled)
+		bytes, status := process_read_line(&session.process, timeout, &session.cancelled)
 		switch status {
 		case .Ok:
 		case .Closed:
 			session.err = .Process_Exited
-			return nil, false
+			return "", {}, false
 		case .Timed_Out:
 			session.err = .Timed_Out
-			return nil, false
+			return "", {}, false
 		case .Cancelled:
 			session.err = .Cancelled
-			return nil, false
+			return "", {}, false
 		}
 
-		trimmed := strings.trim_space(string(line))
+		trimmed := strings.trim_space(string(bytes))
 		if len(trimmed) == 0 || trimmed[0] != '{' do continue
 
+		line = strings.clone(trimmed, session.turn_allocator)
+
 		// Skipping it could drop a Result or a control request and hang the session.
-		value, parse_err := json.parse_string(trimmed, parse_integers = true, allocator = session.turn_allocator)
-		if parse_err != nil {
+		if json.unmarshal_string(line, &head, allocator = session.turn_allocator) != nil {
 			session.err = .Bad_Output
-			return nil, false
+			return "", {}, false
 		}
 
-		return value, true
+		return line, head, true
 	}
 }
 
 @(private)
-send_control_request :: proc(session: ^Session, request: string) -> Error {
+send_control_request :: proc(session: ^Session, request: $Request) -> Error {
 	request_number := sync.atomic_add(&session.request_count, 1) + 1
 
-	request_id := fmt.tprintf("req_%d", request_number)
+	line := Wire_Control_Request_Line(Request) {
+		type       = "control_request",
+		request_id = fmt.tprintf("req_%d", request_number),
+		request    = request,
+	}
 
-	builder := strings.builder_make(context.temp_allocator)
-	line := object_begin(&builder)
-	object_string(&line, "type", "control_request")
-	object_string(&line, "request_id", request_id)
-	object_raw(&line, "request", request)
-	object_end(&line)
-	strings.write_byte(&builder, '\n')
-
-	return process_write(&session.process, builder.buf[:])
+	return write_line(session, line)
 }
 
 // Sends the initialize request (with hook registrations) and waits for its answer.
 @(private)
 initialize :: proc(session: ^Session) -> Error {
-	builder := strings.builder_make(context.temp_allocator)
-	request := object_begin(&builder)
-	object_string(&request, "subtype", "initialize")
-	if len(session.opts.hooks) > 0 {
-		object_key(&request, "hooks")
-		write_hooks_config(&builder, session.opts.hooks)
-	}
-	object_end(&request)
+	context.allocator = session.turn_allocator
 
-	send_control_request(session, strings.to_string(builder)) or_return
+	request := Wire_Initialize {
+		subtype = "initialize",
+		hooks   = hooks_config(session.opts.hooks),
+	}
+	send_control_request(session, request) or_return
 
 	timeout := session.opts.start_timeout
 	if timeout == 0 do timeout = DEFAULT_START_TIMEOUT
 
 	for {
-		value, ok := read_value(session, timeout)
-		if !ok do return session.err
+		line, head, read_ok := read_line(session, timeout)
+		if !read_ok do return session.err
 
-		type := field_string(value, "type")
-		if type == "control_request" {
-			handle_control_request(session, value)
+		if head.type == "control_request" {
+			handle_control_request(session, line)
 			continue
 		}
-		if type != "control_response" do continue
+		if head.type != "control_response" do continue
 
-		if field_string(value, "response", "subtype") != "success" {
+		response: Wire_Control_Response_Line
+		unmarshal_err := json.unmarshal_string(line, &response)
+		if unmarshal_err != nil || response.response.subtype != "success" {
 			return .Initialize_Failed
 		}
 

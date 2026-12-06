@@ -114,7 +114,15 @@ build_args :: proc(opts: Options, allocator := context.temp_allocator) -> []stri
 	claude_path := "claude"
 	if opts.claude_path != "" do claude_path = opts.claude_path
 	append(&args, claude_path)
-	append(&args, "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose")
+	append(
+		&args,
+		"-p",
+		"--input-format",
+		"stream-json",
+		"--output-format",
+		"stream-json",
+		"--verbose",
+	)
 
 	flag(&args, "--model", opts.model)
 	flag(&args, "--fallback-model", opts.fallback_model)
@@ -149,7 +157,11 @@ build_args :: proc(opts: Options, allocator := context.temp_allocator) -> []stri
 		append(&args, "--mcp-config", config)
 	}
 	if len(opts.tools) > 0 {
-		tools_config := fmt.aprintf(`{{"mcpServers":{{"%s":{{"type":"sdk","name":"%s"}}}}}}`, TOOLS_SERVER, TOOLS_SERVER)
+		tools_config := fmt.aprintf(
+			`{{"mcpServers":{{"%s":{{"type":"sdk","name":"%s"}}}}}}`,
+			TOOLS_SERVER,
+			TOOLS_SERVER,
+		)
 		append(&args, "--mcp-config", tools_config)
 	}
 	if opts.strict_mcp_config do append(&args, "--strict-mcp-config")
@@ -203,7 +215,10 @@ check_tools :: proc(tools: []Tool) -> Error {
 	for tool in tools {
 		if tool.input_schema == "" do continue
 
-		schema, parse_err := json.parse_string(tool.input_schema, allocator = context.temp_allocator)
+		schema, parse_err := json.parse_string(
+			tool.input_schema,
+			allocator = context.temp_allocator,
+		)
 		if parse_err != nil do return .Bad_Tool_Schema
 
 		_, is_object := schema.(json.Object)

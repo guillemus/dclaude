@@ -46,7 +46,13 @@ Process :: struct {
 }
 
 @(private)
-process_spawn :: proc(process: ^Process, command: []string, cwd: string, env: []string, pass_stderr: bool) -> Error {
+process_spawn :: proc(
+	process: ^Process,
+	command: []string,
+	cwd: string,
+	env: []string,
+	pass_stderr: bool,
+) -> Error {
 	// Writing to a pipe after claude exits would otherwise kill us with SIGPIPE.
 	when ODIN_OS != .Windows {
 		posix.sigignore(.SIGPIPE)
@@ -78,14 +84,16 @@ process_spawn :: proc(process: ^Process, command: []string, cwd: string, env: []
 		}
 	}
 
-	handle, start_err := os.process_start({
-		command     = command,
-		working_dir = cwd,
-		env         = env,
-		stdin       = stdin_read,
-		stdout      = stdout_write,
-		stderr      = stderr_write,
-	})
+	handle, start_err := os.process_start(
+		{
+			command = command,
+			working_dir = cwd,
+			env = env,
+			stdin = stdin_read,
+			stdout = stdout_write,
+			stderr = stderr_write,
+		},
+	)
 
 	// The child has its own copies of these ends now.
 	os.close(stdin_read)
@@ -107,7 +115,11 @@ process_spawn :: proc(process: ^Process, command: []string, cwd: string, env: []
 	process.stderr = stderr_read
 
 	if stderr_read != nil {
-		process.stderr_thread = thread.create_and_start_with_poly_data(process, drain_stderr, context)
+		process.stderr_thread = thread.create_and_start_with_poly_data(
+			process,
+			drain_stderr,
+			context,
+		)
 	}
 
 	return nil
@@ -137,7 +149,14 @@ drain_stderr :: proc(process: ^Process) {
 // Returns the next line without its newline. The slice is valid until the next call.
 // `timeout` (0 means none) limits the wait for a whole line.
 @(private)
-process_read_line :: proc(process: ^Process, timeout: time.Duration, cancelled: ^bool) -> ([]byte, Read_Status) {
+process_read_line :: proc(
+	process: ^Process,
+	timeout: time.Duration,
+	cancelled: ^bool,
+) -> (
+	[]byte,
+	Read_Status,
+) {
 	start := time.tick_now()
 	for {
 		unread := process.read_buffer[process.read_start:]
@@ -166,7 +185,12 @@ process_read_line :: proc(process: ^Process, timeout: time.Duration, cancelled: 
 
 // Waits in short slices so `cancel` from another thread is noticed.
 @(private)
-wait_readable :: proc(process: ^Process, start: time.Tick, timeout: time.Duration, cancelled: ^bool) -> Read_Status {
+wait_readable :: proc(
+	process: ^Process,
+	start: time.Tick,
+	timeout: time.Duration,
+	cancelled: ^bool,
+) -> Read_Status {
 	for {
 		if sync.atomic_load(cancelled) do return .Cancelled
 

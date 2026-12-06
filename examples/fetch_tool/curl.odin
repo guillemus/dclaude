@@ -26,7 +26,14 @@ foreign libcurl {
 }
 
 // GETs `url` and returns the body. On failure the body is the error message.
-http_get :: proc(url: string, allocator := context.allocator) -> (body: string, status: int, ok: bool) {
+http_get :: proc(
+	url: string,
+	allocator := context.allocator,
+) -> (
+	body: string,
+	status: int,
+	ok: bool,
+) {
 	handle := curl_easy_init()
 	if handle == nil do return "curl_easy_init failed", 0, false
 

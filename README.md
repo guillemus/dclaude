@@ -59,7 +59,7 @@ for message in claude.next(session) {}
 | `close(session)` | Stops Claude Code and frees everything. |
 | `stderr(session)` | The tail of Claude Code's stderr, for error reports. |
 
-Messages are a union: `System`, `Assistant`, `User`, `Result`, `Stream_Event`, `Other`. Content blocks are `Text`, `Thinking`, `Tool_Use`, `Tool_Result` and `Other_Block`. Each message has a `raw` JSON value for fields the package doesn't model. Read it with `field_string(value, "a", "b")` and the other `field_*` helpers.
+Messages are a union: `System`, `Assistant`, `User`, `Result`, `Stream_Event`, `Other`. Content blocks are `Text`, `Thinking`, `Tool_Use`, `Tool_Result` and `Other_Block`. Free-form JSON comes as text: tool inputs, `Result.structured_output`, and `raw` (the whole line, for fields the package doesn't model). Read it into your own struct with `json.unmarshal_string`.
 
 See `Options` in [claude/options.odin](claude/options.odin) for every option.
 
@@ -67,7 +67,7 @@ See `Options` in [claude/options.odin](claude/options.odin) for every option.
 
 **Errors:** when `next` stops early, `session.err` says why, and the session is done: `close` it. `open` gives up after `start_timeout` (60 seconds by default). Set `idle_timeout` to bound a turn, or call `cancel` from another thread.
 
-**Claude Code versions:** there is no pin. Any recent `claude` works: unknown messages come through as `Other`, unknown fields stay in `raw`, and output that breaks the protocol ends the turn with an error instead of hanging. `session.cli_version` tells you which version is running. Last tested with 2.1.337.
+**Claude Code versions:** there is no pin. Any recent `claude` works: unknown messages and messages of an unexpected shape come through as `Other`, unknown fields stay in `raw`, and output that breaks the protocol ends the turn with an error instead of hanging. `session.cli_version` tells you which version is running. Last tested with 2.1.337.
 
 **Settings:** by default no settings files are loaded, so your own permission rules, hooks and CLAUDE.md files don't change what a session does. Set `setting_sources = {.User, .Project}` to load them.
 
@@ -91,11 +91,20 @@ opts := claude.Options {
 			name         = "lookup_vault",
 			description  = "Returns the code of a vault.",
 			input_schema = `{"type":"object","properties":{"vault":{"type":"string"}},"required":["vault"]}`,
-			handler      = proc(input: json.Value, user_data: rawptr) -> claude.Tool_Output {
-				return {text = "7391"}
-			},
+			handler      = lookup_vault,
 		},
 	},
+}
+
+Vault_Args :: struct {
+	vault: string,
+}
+
+lookup_vault :: proc(input: string, user_data: rawptr) -> claude.Tool_Output {
+	args: Vault_Args
+	if json.unmarshal_string(input, &args) != nil do return {text = "Bad input.", is_error = true}
+
+	return {text = "7391"}
 }
 ```
 

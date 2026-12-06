@@ -5,10 +5,10 @@ import "core:fmt"
 import "core:os"
 
 main :: proc() {
-	session, err := claude.query("In one sentence: what is the Odin programming language?", {
-		model          = "haiku",
-		no_persistence = true,
-	})
+	session, err := claude.query(
+		"In one sentence: what is the Odin programming language?",
+		{model = "haiku", no_persistence = true},
+	)
 	if err != nil {
 		fmt.eprintln("could not start claude:", err)
 		os.exit(1)

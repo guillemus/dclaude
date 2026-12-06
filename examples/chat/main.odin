@@ -10,12 +10,14 @@ import "core:os"
 import "core:strings"
 
 main :: proc() {
-	session, err := claude.open({
-		model            = "haiku",
-		allowed_tools    = {"Read", "Glob", "Grep", "WebSearch"},
-		partial_messages = true,
-		no_persistence   = true,
-	})
+	session, err := claude.open(
+		{
+			model = "haiku",
+			allowed_tools = {"Read", "Glob", "Grep", "WebSearch"},
+			partial_messages = true,
+			no_persistence = true,
+		},
+	)
 	if err != nil {
 		fmt.eprintln("could not start claude:", err)
 		os.exit(1)
@@ -43,8 +45,7 @@ main :: proc() {
 		for message in claude.next(session) {
 			#partial switch m in message {
 			case claude.Stream_Event:
-				delta := claude.delta_text(m) or_continue
-				fmt.print(delta)
+				fmt.print(m.text)
 			case claude.Assistant:
 				for block in m.content {
 					tool_use := block.(claude.Tool_Use) or_continue

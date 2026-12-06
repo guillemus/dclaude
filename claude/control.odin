@@ -1,25 +1,29 @@
 package claude
 
 import "core:encoding/json"
+import "core:fmt"
 import "core:strconv"
 import "core:strings"
 
 // Callbacks run on the thread that calls `next`, with context.allocator set to
 // the session's turn arena, so anything they allocate is freed with the turn.
+// JSON arguments come as text: read them with json.unmarshal_string.
 
 Permission_Request :: struct {
 	tool_name:   string,
-	input:       json.Value,
+	// The tool's input as JSON.
+	input:       string,
 	tool_use_id: string,
 	// Short summary from Claude Code, e.g. the file name for Write.
 	description: string,
-	raw:         json.Value,
+	// The whole control request as JSON.
+	raw:         string,
 }
 
 Permission :: struct {
 	allow:         bool,
-	// Allow only: replaces the tool input. nil keeps it.
-	updated_input: json.Value,
+	// Allow only: a JSON object that replaces the tool input. Empty keeps it.
+	updated_input: string,
 	// Deny only: told to Claude.
 	message:       string,
 	// Deny only: also stop the turn.
@@ -28,7 +32,7 @@ Permission :: struct {
 
 Can_Use_Tool_Proc :: #type proc(req: Permission_Request, user_data: rawptr) -> Permission
 
-allow :: proc(updated_input: json.Value = nil) -> Permission {
+allow :: proc(updated_input := "") -> Permission {
 	return {allow = true, updated_input = updated_input}
 }
 
@@ -78,10 +82,11 @@ Hook_Input :: struct {
 	event:       Hook_Event,
 	// Tool events only.
 	tool_name:   string,
-	tool_input:  json.Value,
+	// Tool events only: the tool's input as JSON.
+	tool_input:  string,
 	tool_use_id: string,
-	// The full hook input, including fields like "prompt" or "tool_response".
-	raw:         json.Value,
+	// The full hook input as JSON, including fields like "prompt" or "tool_response".
+	raw:         string,
 }
 
 Hook_Decision :: enum {
@@ -89,6 +94,14 @@ Hook_Decision :: enum {
 	Allow,
 	Deny,
 	Ask,
+}
+
+@(private)
+hook_decision_names := [Hook_Decision]string {
+	.None  = "",
+	.Allow = "allow",
+	.Deny  = "deny",
+	.Ask   = "ask",
 }
 
 // The zero value lets things continue unchanged.
@@ -123,290 +136,277 @@ Tool_Output :: struct {
 	is_error: bool,
 }
 
-Tool_Proc :: #type proc(input: json.Value, user_data: rawptr) -> Tool_Output
+// `input` is the arguments as a JSON object.
+Tool_Proc :: #type proc(input: string, user_data: rawptr) -> Tool_Output
 
 @(private)
-handle_control_request :: proc(session: ^Session, line: json.Value) {
+handle_control_request :: proc(session: ^Session, line: string) {
 	context.allocator = session.turn_allocator
 
-	request_id := field_string(line, "request_id")
-	request := field(line, "request")
+	// Without a request ID there is nothing to answer.
+	head: Wire_Control_Head
+	if json.unmarshal_string(line, &head) != nil do return
 
-	builder := strings.builder_make()
-	switch field_string(request, "subtype") {
+	switch head.request.subtype {
 	case "can_use_tool":
-		answer_permission(session, &builder, request)
+		answer, error_message := answer_permission(session, line)
+		reply(session, head.request_id, answer, error_message)
+
 	case "hook_callback":
-		answer_hook(session, &builder, request)
+		answer, error_message := answer_hook(session, line)
+		reply(session, head.request_id, answer, error_message)
+
 	case "mcp_message":
-		answer_mcp(session, &builder, request)
+		answer, error_message := answer_mcp(session, line)
+		reply(session, head.request_id, answer, error_message)
+
 	case:
-		send_control_error(session, request_id, "unsupported control request")
+		reply(session, head.request_id, Wire_Subtype{}, "unsupported control request")
+	}
+}
+
+@(private)
+reply :: proc(session: ^Session, request_id: string, answer: $Answer, error_message: string) {
+	if error_message != "" {
+		failure: Wire_Control_Error
+		failure.type = "control_response"
+		failure.response.subtype = "error"
+		failure.response.request_id = request_id
+		failure.response.error = error_message
+		_ = write_line(session, failure)
 		return
 	}
 
-	send_control_success(session, request_id, strings.to_string(builder))
+	success: Wire_Control_Success(Answer)
+	success.type = "control_response"
+	success.response.subtype = "success"
+	success.response.request_id = request_id
+	success.response.response = answer
+	_ = write_line(session, success)
 }
 
 @(private)
-send_control_success :: proc(session: ^Session, request_id, response_json: string) {
-	builder := strings.builder_make(context.temp_allocator)
+answer_permission :: proc(
+	session: ^Session,
+	line: string,
+) -> (
+	answer: Wire_Permission_Answer,
+	error_message: string,
+) {
+	wire: Wire_Permission_Line
+	if json.unmarshal_string(line, &wire) != nil do return {}, "malformed can_use_tool request"
 
-	line := object_begin(&builder)
-	object_string(&line, "type", "control_response")
-	object_key(&line, "response")
-
-	response := object_begin(&builder)
-	object_string(&response, "subtype", "success")
-	object_string(&response, "request_id", request_id)
-	object_raw(&response, "response", response_json)
-	object_end(&response)
-
-	object_end(&line)
-	strings.write_byte(&builder, '\n')
-
-	_ = process_write(&session.process, builder.buf[:])
-}
-
-@(private)
-send_control_error :: proc(session: ^Session, request_id, message: string) {
-	builder := strings.builder_make(context.temp_allocator)
-
-	line := object_begin(&builder)
-	object_string(&line, "type", "control_response")
-	object_key(&line, "response")
-
-	response := object_begin(&builder)
-	object_string(&response, "subtype", "error")
-	object_string(&response, "request_id", request_id)
-	object_string(&response, "error", message)
-	object_end(&response)
-
-	object_end(&line)
-	strings.write_byte(&builder, '\n')
-
-	_ = process_write(&session.process, builder.buf[:])
-}
-
-@(private)
-answer_permission :: proc(session: ^Session, builder: ^strings.Builder, request: json.Value) {
-	input := field(request, "input")
+	request := wire.request
 
 	permission := deny("No permission handler.")
 	if session.opts.can_use_tool != nil {
 		permission_request := Permission_Request {
-			tool_name   = field_string(request, "tool_name"),
-			input       = input,
-			tool_use_id = field_string(request, "tool_use_id"),
-			description = field_string(request, "description"),
-			raw         = request,
+			tool_name   = request.tool_name,
+			input       = json_text(request.input),
+			tool_use_id = request.tool_use_id,
+			description = request.description,
+			raw         = line,
 		}
 		permission = session.opts.can_use_tool(permission_request, session.opts.user_data)
 	}
 
-	answer := object_begin(builder)
-	if permission.allow {
-		updated_input := input
-		if permission.updated_input != nil {
-			updated_input = permission.updated_input
-		}
-
-		object_string(&answer, "behavior", "allow")
-		object_value(&answer, "updatedInput", updated_input)
-	} else {
+	if !permission.allow {
 		message := "Denied by the user."
 		if permission.message != "" do message = permission.message
 
-		object_string(&answer, "behavior", "deny")
-		object_string(&answer, "message", message)
-		if permission.interrupt do object_bool(&answer, "interrupt", true)
+		return {behavior = "deny", message = message, interrupt = permission.interrupt}, ""
 	}
-	object_end(&answer)
+
+	updated_input := request.input
+	if permission.updated_input != "" {
+		parsed, parse_err := json.parse_string(permission.updated_input, parse_integers = true)
+		if parse_err != nil do return {}, "updated_input is not valid JSON"
+
+		updated_input = parsed
+	}
+
+	return {behavior = "allow", updated_input = updated_input}, ""
 }
 
 @(private)
-answer_hook :: proc(session: ^Session, builder: ^strings.Builder, request: json.Value) {
-	callback_id := field_string(request, "callback_id")
-	hook_idx, parsed := strconv.parse_int(strings.trim_prefix(callback_id, "hook_"))
+answer_hook :: proc(
+	session: ^Session,
+	line: string,
+) -> (
+	answer: Wire_Hook_Answer,
+	error_message: string,
+) {
+	wire: Wire_Hook_Line
+	if json.unmarshal_string(line, &wire) != nil do return {}, "malformed hook_callback request"
+
+	request := wire.request
+	hook_idx, parsed := strconv.parse_int(strings.trim_prefix(request.callback_id, "hook_"))
 	known_hook := parsed && hook_idx >= 0 && hook_idx < len(session.opts.hooks)
 
 	output: Hook_Output
 	event := Hook_Event.Pre_Tool_Use
 	if known_hook {
 		hook := session.opts.hooks[hook_idx]
-		input := field(request, "input")
+		raw_input := json_text(request.input)
+
+		// Not every event has tool fields, and a mismatch only loses those.
+		tool: Wire_Hook_Tool
+		_ = json.unmarshal_string(raw_input, &tool)
+
 		hook_input := Hook_Input {
 			event       = hook.event,
-			tool_name   = field_string(input, "tool_name"),
-			tool_input  = field(input, "tool_input"),
-			tool_use_id = field_string(request, "tool_use_id"),
-			raw         = input,
+			tool_name   = tool.tool_name,
+			tool_input  = json_text(tool.tool_input),
+			tool_use_id = request.tool_use_id,
+			raw         = raw_input,
 		}
 		event = hook.event
 		output = hook.callback(hook_input, session.opts.user_data)
 	}
 
-	answer := object_begin(builder)
+	return hook_answer(output, event), ""
+}
+
+@(private)
+hook_answer :: proc(output: Hook_Output, event: Hook_Event) -> Wire_Hook_Answer {
+	answer := Wire_Hook_Answer {
+		continue_turn  = !output.stop,
+		system_message = output.system_message,
+	}
 
 	if output.stop {
-		object_bool(&answer, "continue", false)
-		if output.stop_reason != "" {
-			object_string(&answer, "stopReason", output.stop_reason)
-		}
+		answer.stop_reason = output.stop_reason
 	}
 	if output.block {
-		object_string(&answer, "decision", "block")
-		if output.reason != "" {
-			object_string(&answer, "reason", output.reason)
-		}
-	}
-	if output.system_message != "" {
-		object_string(&answer, "systemMessage", output.system_message)
+		answer.decision = "block"
+		answer.reason = output.reason
 	}
 
-	if output.decision != .None || output.additional_context != "" {
-		object_key(&answer, "hookSpecificOutput")
-		specific := object_begin(builder)
-		object_string(&specific, "hookEventName", hook_event_names[event])
+	if output.decision == .None && output.additional_context == "" do return answer
 
-		switch output.decision {
-		case .None:
-		case .Allow:
-			object_string(&specific, "permissionDecision", "allow")
-		case .Deny:
-			object_string(&specific, "permissionDecision", "deny")
-		case .Ask:
-			object_string(&specific, "permissionDecision", "ask")
-		}
-
-		if output.decision != .None && output.reason != "" {
-			object_string(&specific, "permissionDecisionReason", output.reason)
-		}
-		if output.additional_context != "" {
-			object_string(&specific, "additionalContext", output.additional_context)
-		}
-		object_end(&specific)
+	specific := Wire_Hook_Specific {
+		hook_event_name     = hook_event_names[event],
+		permission_decision = hook_decision_names[output.decision],
+		additional_context  = output.additional_context,
 	}
+	if output.decision != .None {
+		specific.permission_decision_reason = output.reason
+	}
+	answer.hook_specific_output = specific
 
-	object_end(&answer)
+	return answer
 }
 
 // Serves the in-process "odin" MCP server. Its JSON-RPC messages come wrapped in control requests.
 @(private)
-answer_mcp :: proc(session: ^Session, builder: ^strings.Builder, request: json.Value) {
-	message := field(request, "message")
-	method := field_string(message, "method")
+answer_mcp :: proc(
+	session: ^Session,
+	line: string,
+) -> (
+	answer: Wire_Mcp_Answer,
+	error_message: string,
+) {
+	wire: Wire_Mcp_Line
+	if json.unmarshal_string(line, &wire) != nil do return {}, "malformed mcp_message request"
 
-	answer := object_begin(builder)
-	object_key(&answer, "mcp_response")
+	message := wire.request.message
+	mcp_reply := Wire_Mcp_Reply {
+		jsonrpc = "2.0",
+		id      = message.id,
+	}
 
-	reply := object_begin(builder)
-	object_string(&reply, "jsonrpc", "2.0")
-	message_id := field(message, "id")
-	if message_id != nil do object_value(&reply, "id", message_id)
-
-	switch method {
+	switch message.method {
 	case "initialize":
-		protocol_version := field_string(message, "params", "protocolVersion")
-		if protocol_version == "" do protocol_version = "2024-11-05"
+		initialize_result: Wire_Mcp_Initialize
+		initialize_result.protocol_version = message.params.protocol_version
+		if initialize_result.protocol_version == "" {
+			initialize_result.protocol_version = "2024-11-05"
+		}
+		initialize_result.server_info.name = TOOLS_SERVER
+		initialize_result.server_info.version = "0.1.0"
 
-		object_key(&reply, "result")
-		result := object_begin(builder)
-		object_string(&result, "protocolVersion", protocol_version)
-		object_raw(&result, "capabilities", `{"tools":{}}`)
-		object_raw(&result, "serverInfo", `{"name":"odin","version":"0.1.0"}`)
-		object_end(&result)
+		mcp_reply.result = initialize_result
 
 	case "tools/list":
-		object_key(&reply, "result")
-		result := object_begin(builder)
-		object_key(&result, "tools")
-		strings.write_byte(builder, '[')
+		tools := make([]Wire_Mcp_Tool, len(session.opts.tools))
 		for tool, i in session.opts.tools {
-			if i > 0 do strings.write_byte(builder, ',')
-			write_tool_definition(builder, tool)
+			tools[i] = {
+				name         = tool.name,
+				description  = tool.description,
+				input_schema = tool_schema(tool),
+			}
 		}
-		strings.write_byte(builder, ']')
-		object_end(&result)
+
+		mcp_reply.result = Wire_Mcp_Tool_List {
+			tools = tools,
+		}
 
 	case "tools/call":
-		tool_name := field_string(message, "params", "name")
-		arguments := field(message, "params", "arguments")
+		arguments := json_text(message.params.arguments)
+		if arguments == "" do arguments = "{}"
 
-		output := Tool_Output{text = "Unknown tool.", is_error = true}
+		output := Tool_Output {
+			text     = "Unknown tool.",
+			is_error = true,
+		}
 		for tool in session.opts.tools {
-			if tool.name != tool_name do continue
+			if tool.name != message.params.name do continue
 
 			output = tool.handler(arguments, session.opts.user_data)
 			break
 		}
 
-		object_key(&reply, "result")
-		result := object_begin(builder)
-		object_key(&result, "content")
-		strings.write_byte(builder, '[')
-		content := object_begin(builder)
-		object_string(&content, "type", "text")
-		object_string(&content, "text", output.text)
-		object_end(&content)
-		strings.write_byte(builder, ']')
-		if output.is_error do object_bool(&result, "isError", true)
-		object_end(&result)
+		content := make([]Wire_Text_Block, 1)
+		content[0] = {
+			type = "text",
+			text = output.text,
+		}
+		mcp_reply.result = Wire_Mcp_Tool_Call {
+			content  = content,
+			is_error = output.is_error,
+		}
 
 	case:
-		if strings.has_prefix(method, "notifications/") {
-			object_raw(&reply, "result", "{}")
+		if strings.has_prefix(message.method, "notifications/") {
+			mcp_reply.result = Wire_Mcp_Empty{}
 		} else {
-			object_raw(&reply, "error", `{"code":-32601,"message":"Method not found"}`)
+			mcp_reply.error = Wire_Mcp_Error {
+				code    = -32601,
+				message = "Method not found",
+			}
 		}
 	}
 
-	object_end(&reply)
-	object_end(&answer)
+	return {mcp_response = mcp_reply}, ""
 }
 
+// The tool's schema, already checked by `open`.
 @(private)
-write_tool_definition :: proc(builder: ^strings.Builder, tool: Tool) {
-	input_schema := `{"type":"object","properties":{}}`
-	if tool.input_schema != "" do input_schema = tool.input_schema
+tool_schema :: proc(tool: Tool) -> json.Value {
+	schema_json := `{"type":"object","properties":{}}`
+	if tool.input_schema != "" do schema_json = tool.input_schema
 
-	definition := object_begin(builder)
-	object_string(&definition, "name", tool.name)
-	object_string(&definition, "description", tool.description)
-	object_raw(&definition, "inputSchema", input_schema)
-	object_end(&definition)
+	schema, _ := json.parse_string(schema_json, parse_integers = true)
+	return schema
 }
 
-// The hooks part of the initialize request. Callback IDs are "hook_<index into Options.hooks>".
+// Callback IDs are "hook_<index into Options.hooks>".
 @(private)
-write_hooks_config :: proc(builder: ^strings.Builder, hooks: []Hook) {
-	config := object_begin(builder)
+hooks_config :: proc(hooks: []Hook) -> map[string][dynamic]Wire_Hook_Matcher {
+	config := make(map[string][dynamic]Wire_Hook_Matcher)
 
-	for event in Hook_Event {
-		started := false
-		for hook, hook_idx in hooks {
-			if hook.event != event do continue
+	for hook, hook_idx in hooks {
+		callback_ids := make([]string, 1)
+		callback_ids[0] = fmt.aprintf("hook_%d", hook_idx)
 
-			if started {
-				strings.write_byte(builder, ',')
-			} else {
-				object_key(&config, hook_event_names[event])
-				strings.write_byte(builder, '[')
-				started = true
-			}
-
-			matcher := object_begin(builder)
-			if hook.matcher != "" {
-				object_string(&matcher, "matcher", hook.matcher)
-			}
-			object_key(&matcher, "hookCallbackIds")
-			strings.write_string(builder, `["hook_`)
-			strings.write_int(builder, hook_idx)
-			strings.write_string(builder, `"]`)
-			object_end(&matcher)
-		}
-		if started do strings.write_byte(builder, ']')
+		event_name := hook_event_names[hook.event]
+		matchers := config[event_name]
+		append(
+			&matchers,
+			Wire_Hook_Matcher{matcher = hook.matcher, hook_callback_ids = callback_ids},
+		)
+		config[event_name] = matchers
 	}
 
-	object_end(&config)
+	return config
 }
