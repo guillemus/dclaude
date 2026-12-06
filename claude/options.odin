@@ -2,8 +2,11 @@ package claude
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
+import "core:slice"
 import "core:strings"
+import "core:time"
 
 // Everything is optional. Zero values leave Claude Code's defaults alone.
 Options :: struct {
@@ -63,6 +66,11 @@ Options :: struct {
 	// Show claude's stderr in ours instead of capturing it.
 	debug_stderr:         bool,
 	extra_args:           []string,
+	// How long `open` waits for Claude Code to answer. 0 means 60 seconds.
+	start_timeout:        time.Duration,
+	// Longest wait for the next line during a turn. 0 means no limit.
+	// A long tool run can be silent, so set it above your slowest tool.
+	idle_timeout:         time.Duration,
 }
 
 Permission_Mode :: enum {
@@ -203,4 +211,25 @@ check_tools :: proc(tools: []Tool) -> Error {
 	}
 
 	return nil
+}
+
+@(private)
+clone_tools :: proc(tools: []Tool, allocator: mem.Allocator) -> []Tool {
+	cloned := slice.clone(tools, allocator)
+	for &tool in cloned {
+		tool.name = strings.clone(tool.name, allocator)
+		tool.description = strings.clone(tool.description, allocator)
+		tool.input_schema = strings.clone(tool.input_schema, allocator)
+	}
+	return cloned
+}
+
+@(private)
+delete_tools :: proc(tools: []Tool, allocator: mem.Allocator) {
+	for tool in tools {
+		delete(tool.name, allocator)
+		delete(tool.description, allocator)
+		delete(tool.input_schema, allocator)
+	}
+	delete(tools, allocator)
 }

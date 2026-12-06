@@ -55,6 +55,7 @@ for message in claude.next(session) {}
 | `send(session, prompt)` | Starts a turn. |
 | `next(session)` | Iterator over the turn's messages. Ends after the `Result`. |
 | `interrupt`, `set_model`, `set_permission_mode` | Control a running session. Safe from another thread. |
+| `cancel(session)` | Gives up on a stuck session: `next` returns with `.Cancelled`. Safe from another thread. |
 | `close(session)` | Stops Claude Code and frees everything. |
 | `stderr(session)` | The tail of Claude Code's stderr, for error reports. |
 
@@ -62,7 +63,11 @@ Messages are a union: `System`, `Assistant`, `User`, `Result`, `Stream_Event`, `
 
 See `Options` in [claude/options.odin](claude/options.odin) for every option.
 
-**Memory:** a turn's messages live in an arena that the next `send` or `close` frees. Clone anything you want to keep longer.
+**Memory:** a turn's messages live in an arena that the next `send` or `close` frees. Clone anything you want to keep longer. `open` copies `tools` and `hooks`, so only `user_data` has to outlive the session.
+
+**Errors:** when `next` stops early, `session.err` says why, and the session is done: `close` it. `open` gives up after `start_timeout` (60 seconds by default). Set `idle_timeout` to bound a turn, or call `cancel` from another thread.
+
+**Claude Code versions:** there is no pin. Any recent `claude` works: unknown messages come through as `Other`, unknown fields stay in `raw`, and output that breaks the protocol ends the turn with an error instead of hanging. `session.cli_version` tells you which version is running. Last tested with 2.1.337.
 
 **Settings:** by default no settings files are loaded, so your own permission rules, hooks and CLAUDE.md files don't change what a session does. Set `setting_sources = {.User, .Project}` to load them.
 

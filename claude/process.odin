@@ -1,5 +1,6 @@
 package claude
 
+import "core:c"
 import "core:os"
 import "core:slice"
 import "core:sync"
@@ -12,6 +13,18 @@ STDERR_KEEP :: 16 * 1024
 
 @(private)
 READ_CHUNK :: 64 * 1024
+
+// How often a waiting read checks for `cancel`.
+@(private)
+POLL_SLICE :: 100 * time.Millisecond
+
+@(private)
+Read_Status :: enum {
+	Ok,
+	Closed,
+	Timed_Out,
+	Cancelled,
+}
 
 // Pipes get close-on-exec only after they are created, so a fork on another
 // thread in between would leak them into the wrong child.
@@ -122,13 +135,15 @@ drain_stderr :: proc(process: ^Process) {
 }
 
 // Returns the next line without its newline. The slice is valid until the next call.
+// `timeout` (0 means none) limits the wait for a whole line.
 @(private)
-process_read_line :: proc(process: ^Process) -> ([]byte, bool) {
+process_read_line :: proc(process: ^Process, timeout: time.Duration, cancelled: ^bool) -> ([]byte, Read_Status) {
+	start := time.tick_now()
 	for {
 		unread := process.read_buffer[process.read_start:]
 		if newline_idx, found := slice.linear_search(unread, '\n'); found {
 			process.read_start += newline_idx + 1
-			return unread[:newline_idx], true
+			return unread[:newline_idx], .Ok
 		}
 
 		if process.read_start > 0 {
@@ -137,12 +152,36 @@ process_read_line :: proc(process: ^Process) -> ([]byte, bool) {
 			process.read_start = 0
 		}
 
+		wait_status := wait_readable(process, start, timeout, cancelled)
+		if wait_status != .Ok do return nil, wait_status
+
 		old_len := len(process.read_buffer)
 		resize(&process.read_buffer, old_len + READ_CHUNK)
 		read_count, _ := os.read(process.stdout, process.read_buffer[old_len:])
 		resize(&process.read_buffer, old_len + max(read_count, 0))
 
-		if read_count <= 0 do return nil, false
+		if read_count <= 0 do return nil, .Closed
+	}
+}
+
+// Waits in short slices so `cancel` from another thread is noticed.
+@(private)
+wait_readable :: proc(process: ^Process, start: time.Tick, timeout: time.Duration, cancelled: ^bool) -> Read_Status {
+	for {
+		if sync.atomic_load(cancelled) do return .Cancelled
+
+		wait := POLL_SLICE
+		if timeout > 0 {
+			left := timeout - time.tick_since(start)
+			if left <= 0 do return .Timed_Out
+			wait = min(wait, left)
+		}
+
+		fds := [1]posix.pollfd{{fd = posix.FD(os.fd(process.stdout)), events = {.IN}}}
+		wait_ms := max(c.int(time.duration_milliseconds(wait)), 1)
+		ready := posix.poll(&fds[0], 1, wait_ms)
+		// Errors other than EINTR are left for the read to report.
+		if ready > 0 || (ready < 0 && posix.errno() != .EINTR) do return .Ok
 	}
 }
 

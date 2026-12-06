@@ -1,9 +1,13 @@
 package claude
 
 import "core:encoding/json"
+import "core:mem/virtual"
+import "core:os"
 import "core:slice"
 import "core:strings"
 import "core:testing"
+import "core:thread"
+import "core:time"
 
 WRITE_ALLOWED :: #load("../testdata/write_allowed.jsonl", string)
 WRITE_DENIED :: #load("../testdata/write_denied.jsonl", string)
@@ -324,4 +328,116 @@ test_bad_tool_schema :: proc(t: ^testing.T) {
 	session, err := open({tools = {{name = "x", input_schema = "[1,2", handler = noop_tool}}})
 	testing.expect(t, session == nil)
 	testing.expect_value(t, err, Error.Bad_Tool_Schema)
+}
+
+// A session wired to pipes instead of a real claude process.
+@(private = "file")
+Fake :: struct {
+	session:    ^Session,
+	// What the test writes here, the session reads as claude's stdout.
+	claude_out: ^os.File,
+	claude_in:  ^os.File,
+}
+
+@(private = "file")
+fake_open :: proc(opts: Options = {}) -> Fake {
+	session := new(Session)
+	session.opts = opts
+	session.allocator = context.allocator
+	_ = virtual.arena_init_growing(&session.turn_arena)
+	session.turn_allocator = virtual.arena_allocator(&session.turn_arena)
+
+	out_read, out_write, _ := os.pipe()
+	in_read, in_write, _ := os.pipe()
+	session.process.stdout = out_read
+	session.process.stdin = in_write
+	session.pending_turns = 1
+
+	return {session, out_write, in_read}
+}
+
+// Not `close`: there is no process to wait for.
+@(private = "file")
+fake_close :: proc(fake: Fake) {
+	os.close(fake.claude_out)
+	os.close(fake.claude_in)
+	os.close(fake.session.process.stdout)
+	os.close(fake.session.process.stdin)
+	delete(fake.session.process.read_buffer)
+	virtual.arena_destroy(&fake.session.turn_arena)
+	delete(fake.session.session_id)
+	delete(fake.session.cli_version)
+	free(fake.session)
+}
+
+@(test)
+test_bad_output :: proc(t: ^testing.T) {
+	fake := fake_open()
+	defer fake_close(fake)
+
+	os.write_string(fake.claude_out, "[SandboxDebug] not json\n")
+	os.write_string(fake.claude_out, `{"type":"system","subtype":"init","session_id":"s1","claude_code_version":"2.1.337"}` + "\n")
+	os.write_string(fake.claude_out, `{"type":"assistant","message":` + "\n")
+
+	message, ok := next(fake.session)
+	testing.expect(t, ok)
+	_, is_system := message.(System)
+	testing.expect(t, is_system)
+	testing.expect_value(t, fake.session.cli_version, "2.1.337")
+	testing.expect_value(t, fake.session.session_id, "s1")
+
+	_, ok = next(fake.session)
+	testing.expect(t, !ok)
+	testing.expect_value(t, fake.session.err, Error.Bad_Output)
+	testing.expect_value(t, send(fake.session, "hi"), Error.Bad_Output)
+}
+
+@(test)
+test_idle_timeout :: proc(t: ^testing.T) {
+	fake := fake_open({idle_timeout = 50 * time.Millisecond})
+	defer fake_close(fake)
+
+	start := time.tick_now()
+	_, ok := next(fake.session)
+	testing.expect(t, !ok)
+	testing.expect_value(t, fake.session.err, Error.Timed_Out)
+	testing.expect(t, time.tick_since(start) < time.Second)
+}
+
+@(test)
+test_cancel :: proc(t: ^testing.T) {
+	fake := fake_open()
+	defer fake_close(fake)
+
+	canceller := thread.create_and_start_with_poly_data(fake.session, proc(session: ^Session) {
+		time.sleep(50 * time.Millisecond)
+		cancel(session)
+	})
+	defer thread.destroy(canceller)
+
+	start := time.tick_now()
+	_, ok := next(fake.session)
+	thread.join(canceller)
+
+	testing.expect(t, !ok)
+	testing.expect_value(t, fake.session.err, Error.Cancelled)
+	testing.expect(t, time.tick_since(start) < time.Second)
+	testing.expect_value(t, send(fake.session, "hi"), Error.Cancelled)
+}
+
+@(test)
+test_tools_are_copied :: proc(t: ^testing.T) {
+	noop_tool :: proc(input: json.Value, user_data: rawptr) -> Tool_Output {
+		return {}
+	}
+
+	name := strings.clone("lookup")
+	tools := []Tool{{name = name, description = "Looks up.", handler = noop_tool}}
+	cloned := clone_tools(tools, context.allocator)
+	defer delete_tools(cloned, context.allocator)
+	delete(name)
+
+	testing.expect_value(t, cloned[0].name, "lookup")
+	testing.expect_value(t, cloned[0].description, "Looks up.")
+	testing.expect(t, cloned[0].handler != nil)
 }
