@@ -73,7 +73,14 @@ open :: proc(opts: Options = {}, allocator := context.allocator) -> (^Session, E
 
 	command := build_args(opts)
 	env := build_env(opts)
-	spawn_err := process_spawn(&session.process, command, opts.cwd, env, opts.debug_stderr)
+	spawn_err := process_spawn(
+		&session.process,
+		command,
+		opts.cwd,
+		env,
+		opts.debug_stderr,
+		allocator,
+	)
 	if spawn_err != nil {
 		virtual.arena_destroy(&session.turn_arena)
 		free(session, allocator)

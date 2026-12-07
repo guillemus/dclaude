@@ -69,6 +69,10 @@ See `Options` in [claude/options.odin](claude/options.odin) for every option.
 
 **Claude Code versions:** there is no pin. Any recent `claude` works: unknown messages and messages of an unexpected shape come through as `Other`, unknown fields stay in `raw`, and output that breaks the protocol ends the turn with an error instead of hanging. `session.cli_version` tells you which version is running. Last tested with 2.1.337.
 
+**Environment:** Claude Code inherits yours, and `env` adds to it or overrides it. With `clean_env = true` it gets only `env`, so pass what it needs, such as `HOME`, `PATH` and any auth variables.
+
+**Signals:** `open` makes the whole process ignore `SIGPIPE`, so writing to an exited `claude` is an error instead of a crash.
+
 **Settings:** by default no settings files are loaded, so your own permission rules, hooks and CLAUDE.md files don't change what a session does. Set `setting_sources = {.User, .Project}` to load them.
 
 ## Permissions, hooks and tools
@@ -121,8 +125,12 @@ odin run examples/fetch_tool  # an Odin tool that fetches URLs with libcurl
 ## Tests
 
 ```sh
-odin test claude      # unit tests, no network
+odin test claude      # unit tests, no network, needs nu
 odin test tests/e2e   # runs the real claude with Haiku, costs a few cents
 ```
 
 The end-to-end tests check the protocol strictly. Checks that depend on what the model says get up to three tries.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

@@ -1,6 +1,7 @@
 package claude
 
 import "core:c"
+import "core:mem"
 import "core:os"
 import "core:slice"
 import "core:sync"
@@ -14,9 +15,16 @@ STDERR_KEEP :: 16 * 1024
 @(private)
 READ_CHUNK :: 64 * 1024
 
-// How often a waiting read checks for `cancel`.
+@(private)
+STDERR_CHUNK :: 4 * 1024
+
+// How often a waiting read checks for `cancel` or `close`.
 @(private)
 POLL_SLICE :: 100 * time.Millisecond
+
+// How long `close` keeps reading stderr that is still arriving.
+@(private)
+STDERR_DRAIN :: 100 * time.Millisecond
 
 @(private)
 Read_Status :: enum {
@@ -40,6 +48,7 @@ Process :: struct {
 	stderr_thread: ^thread.Thread,
 	stderr_mu:     sync.Mutex,
 	stderr_tail:   [dynamic]byte,
+	stderr_stop:   bool,
 	write_mu:      sync.Mutex,
 	read_buffer:   [dynamic]byte,
 	read_start:    int,
@@ -52,6 +61,7 @@ process_spawn :: proc(
 	cwd: string,
 	env: []string,
 	pass_stderr: bool,
+	allocator: mem.Allocator,
 ) -> Error {
 	// Writing to a pipe after claude exits would otherwise kill us with SIGPIPE.
 	when ODIN_OS != .Windows {
@@ -113,8 +123,12 @@ process_spawn :: proc(
 	process.stdin = stdin_write
 	process.stdout = stdout_read
 	process.stderr = stderr_read
+	// Set explicitly: reads happen while context.allocator is the turn arena.
+	process.read_buffer = make([dynamic]byte, allocator)
 
 	if stderr_read != nil {
+		// Big enough that the stderr thread never allocates.
+		process.stderr_tail = make([dynamic]byte, 0, 2 * STDERR_KEEP + STDERR_CHUNK, allocator)
 		process.stderr_thread = thread.create_and_start_with_poly_data(
 			process,
 			drain_stderr,
@@ -125,11 +139,24 @@ process_spawn :: proc(
 	return nil
 }
 
-// Keeps the last STDERR_KEEP bytes or so of claude's stderr.
+// Keeps the last STDERR_KEEP bytes or so of claude's stderr. Can't wait for EOF:
+// processes that claude started may hold the pipe open after it exits.
 @(private)
 drain_stderr :: proc(process: ^Process) {
-	buffer: [4096]byte
+	buffer: [STDERR_CHUNK]byte
+	stop_seen: Maybe(time.Tick)
 	for {
+		if stop_seen == nil && sync.atomic_load(&process.stderr_stop) {
+			stop_seen = time.tick_now()
+		}
+		stopped_at, stopping := stop_seen.?
+		if stopping && time.tick_since(stopped_at) > STDERR_DRAIN do return
+
+		if !poll_readable(process.stderr, stopping ? 0 : POLL_SLICE) {
+			if stopping do return
+			continue
+		}
+
 		read_count, read_err := os.read(process.stderr, buffer[:])
 		if read_count > 0 {
 			sync.guard(&process.stderr_mu)
@@ -144,6 +171,15 @@ drain_stderr :: proc(process: ^Process) {
 
 		if read_err != nil || read_count <= 0 do return
 	}
+}
+
+// Whether a read won't block. Errors other than EINTR count, so the read reports them.
+@(private)
+poll_readable :: proc(file: ^os.File, wait: time.Duration) -> bool {
+	fds := [1]posix.pollfd{{fd = posix.FD(os.fd(file)), events = {.IN}}}
+	ready := posix.poll(&fds[0], 1, c.int(time.duration_milliseconds(wait)))
+
+	return ready > 0 || (ready < 0 && posix.errno() != .EINTR)
 }
 
 // Returns the next line without its newline. The slice is valid until the next call.
@@ -201,11 +237,7 @@ wait_readable :: proc(
 			wait = min(wait, left)
 		}
 
-		fds := [1]posix.pollfd{{fd = posix.FD(os.fd(process.stdout)), events = {.IN}}}
-		wait_ms := max(c.int(time.duration_milliseconds(wait)), 1)
-		ready := posix.poll(&fds[0], 1, wait_ms)
-		// Errors other than EINTR are left for the read to report.
-		if ready > 0 || (ready < 0 && posix.errno() != .EINTR) do return .Ok
+		if poll_readable(process.stdout, max(wait, time.Millisecond)) do return .Ok
 	}
 }
 
@@ -253,6 +285,7 @@ process_close :: proc(process: ^Process, grace: time.Duration) {
 	if process.stdout != nil do os.close(process.stdout)
 
 	if process.stderr_thread != nil {
+		sync.atomic_store(&process.stderr_stop, true)
 		thread.join(process.stderr_thread)
 		thread.destroy(process.stderr_thread)
 	}

@@ -1,0 +1,11 @@
+{
+	"$schema": "https://raw.githubusercontent.com/DanielGavin/ols/master/misc/ols.schema.json",
+	"checker_args": "-vet",
+	"profile": "default",
+	"profiles": [
+		{
+			"name": "default",
+			"checker_path": ["claude", "tests/e2e", "examples/hello", "examples/chat", "examples/fetch_tool"]
+		}
+	]
+}

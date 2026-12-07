@@ -59,8 +59,11 @@ Options :: struct {
 	partial_messages:     bool,
 	add_dirs:             []string,
 	cwd:                  string,
-	// Extra "KEY=VALUE" entries added to the inherited environment.
+	// "KEY=VALUE" entries added to the inherited environment, replacing variables of the same name.
 	env:                  []string,
+	// Don't inherit our environment: claude gets only `env`. Pass what it needs,
+	// such as HOME, PATH and any auth variables.
+	clean_env:            bool,
 	// Path to the claude binary. Defaults to "claude" on PATH.
 	claude_path:          string,
 	// Show claude's stderr in ours instead of capturing it.
@@ -196,17 +199,38 @@ build_args :: proc(opts: Options, allocator := context.temp_allocator) -> []stri
 	return args[:]
 }
 
-// nil means "inherit unchanged".
+// nil means "inherit unchanged", so a clean environment is never nil, even when empty.
 @(private)
 build_env :: proc(opts: Options, allocator := context.temp_allocator) -> []string {
-	if len(opts.env) == 0 do return nil
+	if len(opts.env) == 0 && !opts.clean_env do return nil
 
-	inherited, _ := os.environ(allocator)
-	env := make([dynamic]string, 0, len(inherited) + len(opts.env), allocator)
-	append(&env, ..inherited)
+	inherited: []string
+	if !opts.clean_env do inherited, _ = os.environ(allocator)
+
+	// The extra slot keeps the slice from being nil when there are no entries.
+	env := make([dynamic]string, 0, len(inherited) + len(opts.env) + 1, allocator)
+	// A repeated name would leave the child with the first value, the inherited one.
+	for entry in inherited {
+		if !env_has_name(opts.env, env_name(entry)) do append(&env, entry)
+	}
 	append(&env, ..opts.env)
 
 	return env[:]
+}
+
+@(private)
+env_name :: proc(entry: string) -> string {
+	name := entry
+	if equals_idx := strings.index_byte(entry, '='); equals_idx >= 0 do name = entry[:equals_idx]
+	return name
+}
+
+@(private)
+env_has_name :: proc(entries: []string, name: string) -> bool {
+	for entry in entries {
+		if env_name(entry) == name do return true
+	}
+	return false
 }
 
 // Checks that every tool schema is a JSON object before starting.
